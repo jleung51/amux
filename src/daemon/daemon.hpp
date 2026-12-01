@@ -53,6 +53,11 @@ class RpcError : public std::runtime_error {
 class Agent : public std::enable_shared_from_this<Agent> {
  public:
   Agent(Daemon& daemon, store::AgentRecord record, bool fresh);
+  ~Agent();
+  Agent(const Agent&) = delete;
+  Agent& operator=(const Agent&) = delete;
+  Agent(Agent&&) = delete;
+  Agent& operator=(Agent&&) = delete;
 
   void start();
   const std::string& id() const { return rec_.id; }
@@ -69,6 +74,8 @@ class Agent : public std::enable_shared_from_this<Agent> {
   void attach(const std::shared_ptr<ClientSession>& client, int rows, int cols);
   void detach(const ClientSession* client);
   std::string screen_text() const;
+  void set_topic(const std::string& topic_id) { rec_.topic_id = topic_id; }
+  void set_option(const std::string& key, const std::string& value);  // "mode" or "model"
   json to_json() const;
 
  private:
@@ -86,6 +93,10 @@ class Agent : public std::enable_shared_from_this<Agent> {
   void on_acp_line(std::string_view line, std::uint64_t end_offset, std::vector<json>& outgoing);
   void handle_acp_response(const acp::Message& m, std::vector<json>& outgoing);
   json acp_request(const std::string& method, json params);  // records it; caller sends
+  void send_initial_prompt(std::vector<json>& outgoing);
+  void absorb_session_info(const json& result);
+  void update_acp_info(const std::string& key, const std::string& value);
+  void apply_requested_options(std::vector<json>& outgoing);
   void send_acp(const json& message);
 
   void set_state(const std::string& s);
@@ -101,6 +112,7 @@ class Agent : public std::enable_shared_from_this<Agent> {
   bool writing_ = false;
   bool connected_ = false;
   bool exit_seen_ = false;
+  bool loading_ = false;  // session/load in flight: updates replay history we already have
   int log_fd_ = -1;
   std::uint64_t log_end_ = 0;
   acp::LineSplitter splitter_;
@@ -147,6 +159,8 @@ class Daemon {
 
   std::shared_ptr<Agent> agent(const std::string& id);
   json spawn(const json& params);
+  json resume(const json& params);
+  json topics();
   json list_agents(bool all);
   json status();
   json attention();
@@ -156,6 +170,7 @@ class Daemon {
  private:
   asio::awaitable<void> accept_loop();
   void recover();
+  json launch(const store::AgentRecord& rec, const json& params);
 
   asio::io_context& io_;
   Paths paths_;

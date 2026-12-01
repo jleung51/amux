@@ -26,6 +26,10 @@ struct AgentRecord {
   std::optional<int> exit_status;
   std::string acp_session_id;
   std::string initial_prompt;  // sent once the ACP session exists
+  std::string topic_id = "general";
+  std::int64_t read_at = 0;  // when the user last looked; newer activity is "unread"
+  nlohmann::json options = nlohmann::json::object();   // requested {"mode", "model"}
+  nlohmann::json acp_info = nlohmann::json::object();  // what the agent reports: modes, models
   std::int64_t created_at = 0;
   std::int64_t updated_at = 0;
 };
@@ -58,7 +62,25 @@ struct TranscriptEntry {
   std::int64_t created_at = 0;
 };
 
+struct TopicRecord {
+  std::string id;  // slug of the name
+  std::string name;
+  bool pinned = false;
+  bool archived = false;
+  std::int64_t created_at = 0;
+};
+
+struct SearchHit {
+  std::string agent_id;
+  std::string title;
+  std::string state;
+  std::string topic_id;
+  std::string snippet;
+  std::int64_t updated_at = 0;
+};
+
 std::int64_t now_ms();
+std::string topic_id_for(const std::string& name);
 
 class Store {
  public:
@@ -75,6 +97,10 @@ class Store {
   void set_acked(const std::string& id, std::int64_t offset);
   void set_acp_session(const std::string& id, const std::string& session_id);
   void clear_initial_prompt(const std::string& id);
+  void set_initial_prompt(const std::string& id, const std::string& prompt);
+  void set_options(const std::string& id, const nlohmann::json& options);
+  void mark_read(const std::string& id);
+  void set_acp_info(const std::string& id, const nlohmann::json& info);
 
   std::int64_t alloc_rpc_id(const std::string& agent_id);
   void add_outbound(const OutboundRequest& r);
@@ -92,6 +118,21 @@ class Store {
   std::vector<TranscriptEntry> transcript(const std::string& agent_id, std::int64_t after_seq);
 
   void add_event(const std::string& agent_id, const std::string& kind, const nlohmann::json& data);
+
+  TopicRecord ensure_topic(const std::string& name);
+  std::optional<TopicRecord> get_topic(const std::string& id);
+  std::vector<TopicRecord> list_topics(bool include_archived);
+  void set_topic_flags(const std::string& id, std::optional<bool> pinned, std::optional<bool> archived);
+  void move_agent(const std::string& agent_id, const std::string& topic_id);
+
+  // Resets run-specific fields so the same session can start a new agent run
+  // (ADR-14: the session keeps its id, topic and transcript).
+  void begin_new_run(const std::string& agent_id);
+
+  // Sessions whose title or transcript contains `query`, most recent first.
+  std::vector<SearchHit> search(const std::string& query, std::size_t limit);
+  // Most recent agent, tool, permission or plan line (else any line), for the overview.
+  std::string last_activity(const std::string& agent_id);
 
  private:
   void migrate();

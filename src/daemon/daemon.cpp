@@ -12,6 +12,7 @@
 #include <asio/as_tuple.hpp>
 #include <filesystem>
 #include <random>
+#include <tuple>
 
 #include "host/shim_launcher.hpp"
 
@@ -50,6 +51,19 @@ std::vector<std::uint8_t> client_frame(std::uint8_t channel, std::string_view pa
   return f;
 }
 
+std::string last_line(const std::string& text) {
+  std::size_t end = text.size();
+  while (end > 0) {
+    std::size_t start = text.rfind('\n', end - 1);
+    start = start == std::string::npos ? 0 : start + 1;
+    std::string line = text.substr(start, end - start);
+    if (line.find_first_not_of(" \t\n") != std::string::npos) return line;
+    if (start == 0) break;
+    end = start - 1;
+  }
+  return {};
+}
+
 std::string describe_wait_status(int st) {
   if (WIFEXITED(st)) return "exit code " + std::to_string(WEXITSTATUS(st));
   if (WIFSIGNALED(st)) return "signal " + std::to_string(WTERMSIG(st));
@@ -77,7 +91,14 @@ std::string require_string(const json& params, const char* key) {
 Agent::Agent(Daemon& daemon, store::AgentRecord record, bool fresh)
     : d_(daemon), rec_(std::move(record)), fresh_(fresh), sock_(daemon.io()), render_timer_(daemon.io()) {}
 
+Agent::~Agent() {
+  if (log_fd_ >= 0) ::close(log_fd_);
+}
+
 void Agent::start() {
+  for (const auto& o : d_.store().outbound(rec_.id)) {
+    if (o.method == "session/load") loading_ = true;  // restarted mid-load
+  }
   // The scrollback log holds agent output in offset order. Anything past the
   // persisted offset was never acknowledged, and the shim will replay it.
   const auto log_path = d_.paths().scrollback(rec_.id);
@@ -316,7 +337,12 @@ void Agent::on_acp_line(std::string_view line, std::uint64_t, std::vector<json>&
       break;
     case acp::Kind::Notification:
       if (m.method == "session/update") {
-        if (auto t = acp::describe_update(m.params); t && !t->text.empty()) add_transcript(t->kind, t->text, t->merge);
+        const json& upd = m.params.is_object() ? m.params.value("update", json::object()) : json::object();
+        if (upd.is_object() && upd.value("sessionUpdate", "") == "current_mode_update") {
+          update_acp_info("mode", upd.value("currentModeId", ""));
+        } else if (!loading_) {
+          if (auto t = acp::describe_update(m.params); t && !t->text.empty()) add_transcript(t->kind, t->text, t->merge);
+        }
       }
       break;
     case acp::Kind::Request:
@@ -349,13 +375,42 @@ void Agent::handle_acp_response(const acp::Message& m, std::vector<json>& outgoi
     add_transcript("system", req->method + " failed: " + msg, false);
     if (req->method == "session/prompt") {
       set_state(state::kIdle);
+    } else if (req->method == "session/set_mode" || req->method == "session/set_model") {
+      // The session keeps working with its previous setting.
+    } else if (req->method == "session/load") {
+      // ADR-14 fallback: the agent lost the session; start a fresh one.
+      loading_ = false;
+      rec_.acp_session_id.clear();
+      d_.store().set_acp_session(rec_.id, "");
+      add_transcript("system", "starting a new agent session; earlier context is in this transcript only", false);
+      outgoing.push_back(acp_request("session/new", acp::new_session_params(rec_.cwd)));
     } else {
       set_state(state::kFailed);
     }
     return;
   }
   if (req->method == "initialize") {
-    outgoing.push_back(acp_request("session/new", acp::new_session_params(rec_.cwd)));
+    const bool can_load = m.result.is_object() && m.result.contains("agentCapabilities") &&
+                          m.result["agentCapabilities"].is_object() &&
+                          m.result["agentCapabilities"].value("loadSession", false);
+    if (!rec_.acp_session_id.empty() && can_load) {
+      loading_ = true;
+      add_transcript("system", "resuming agent session " + rec_.acp_session_id, false);
+      outgoing.push_back(acp_request("session/load", acp::load_session_params(rec_.acp_session_id, rec_.cwd)));
+    } else {
+      if (!rec_.acp_session_id.empty()) {
+        add_transcript("system", "agent cannot resume sessions; starting a new one", false);
+        rec_.acp_session_id.clear();
+        d_.store().set_acp_session(rec_.id, "");
+      }
+      outgoing.push_back(acp_request("session/new", acp::new_session_params(rec_.cwd)));
+    }
+  } else if (req->method == "session/load") {
+    loading_ = false;
+    absorb_session_info(m.result);
+    set_state(state::kIdle);
+    apply_requested_options(outgoing);
+    send_initial_prompt(outgoing);
   } else if (req->method == "session/new") {
     std::string sid = m.result.is_object() ? m.result.value("sessionId", std::string()) : std::string();
     if (sid.empty()) {
@@ -365,20 +420,106 @@ void Agent::handle_acp_response(const acp::Message& m, std::vector<json>& outgoi
     }
     d_.store().set_acp_session(rec_.id, sid);
     rec_.acp_session_id = sid;
+    absorb_session_info(m.result);
     set_state(state::kIdle);
-    if (!rec_.initial_prompt.empty()) {
-      std::string text = std::move(rec_.initial_prompt);
-      rec_.initial_prompt.clear();
-      d_.store().clear_initial_prompt(rec_.id);
-      add_transcript("user", text, false);
-      outgoing.push_back(acp_request("session/prompt", acp::prompt_params(sid, text)));
-      set_state(state::kWorking);
-    }
+    apply_requested_options(outgoing);
+    send_initial_prompt(outgoing);
+  } else if (req->method == "session/set_mode") {
+    const std::string mode = req->params.value("modeId", "");
+    update_acp_info("mode", mode);
+    add_transcript("system", "permission mode: " + mode, false);
+  } else if (req->method == "session/set_model") {
+    const std::string model = req->params.value("modelId", "");
+    update_acp_info("model", model);
+    add_transcript("system", "model: " + model, false);
   } else if (req->method == "session/prompt") {
     std::string reason = m.result.is_object() ? m.result.value("stopReason", std::string("end_turn")) : "end_turn";
     add_transcript("system", "turn ended: " + reason, false);
     if (d_.store().pending(rec_.id).empty()) set_state(state::kIdle);
   }
+}
+
+// Records the modes and models an agent offers (ACP session/new and
+// session/load results), for the selectors and the session header.
+void Agent::absorb_session_info(const json& result) {
+  if (!result.is_object()) return;
+  json info = rec_.acp_info;
+  if (result.contains("modes") && result["modes"].is_object()) {
+    const json& modes = result["modes"];
+    info["mode"] = modes.value("currentModeId", "");
+    info["modes"] = json::array();
+    for (const auto& m : modes.value("availableModes", json::array())) {
+      if (m.is_object()) info["modes"].push_back({{"id", m.value("id", "")}, {"name", m.value("name", "")}});
+    }
+  }
+  if (result.contains("models") && result["models"].is_object()) {
+    const json& models = result["models"];
+    info["model"] = models.value("currentModelId", "");
+    info["models"] = json::array();
+    for (const auto& m : models.value("availableModels", json::array())) {
+      if (m.is_object()) info["models"].push_back({{"id", m.value("modelId", "")}, {"name", m.value("name", "")}});
+    }
+  }
+  rec_.acp_info = info;
+  d_.store().set_acp_info(rec_.id, info);
+}
+
+void Agent::update_acp_info(const std::string& key, const std::string& value) {
+  if (value.empty()) return;
+  rec_.acp_info[key] = value;
+  d_.store().set_acp_info(rec_.id, rec_.acp_info);
+  notify({{"type", "info"}, {key, value}});
+}
+
+namespace {
+bool offers(const json& info, const char* list, const std::string& id) {
+  if (!info.contains(list) || !info[list].is_array()) return false;
+  for (const auto& e : info[list]) {
+    if (e.value("id", "") == id) return true;
+  }
+  return false;
+}
+}  // namespace
+
+// ADR-16: settings chosen in the launcher are applied through the protocol
+// once the agent has said which modes and models it offers.
+void Agent::apply_requested_options(std::vector<json>& outgoing) {
+  for (const auto& [key, list, method, param] :
+       {std::tuple{"mode", "modes", "session/set_mode", "modeId"},
+        std::tuple{"model", "models", "session/set_model", "modelId"}}) {
+    const std::string want = rec_.options.value(key, "");
+    if (want.empty() || want == rec_.acp_info.value(key, "")) continue;
+    if (!offers(rec_.acp_info, list, want)) {
+      add_transcript("system", std::string("agent does not offer ") + key + " '" + want + "'", false);
+      continue;
+    }
+    outgoing.push_back(acp_request(method, {{"sessionId", rec_.acp_session_id}, {param, want}}));
+  }
+}
+
+void Agent::set_option(const std::string& key, const std::string& value) {
+  if (!is_acp()) throw RpcError(-32000, "selectors need an ACP session");
+  if (key != "mode" && key != "model") throw RpcError(-32602, "unknown setting " + key);
+  rec_.options[key] = value;
+  d_.store().set_options(rec_.id, rec_.options);
+  if (!connected_ || rec_.acp_session_id.empty() || loading_) return;  // applied when the session is ready
+  std::vector<json> outgoing;
+  {
+    auto tx = d_.store().transaction();
+    apply_requested_options(outgoing);
+    tx.commit();
+  }
+  for (const auto& m : outgoing) send_acp(m);
+}
+
+void Agent::send_initial_prompt(std::vector<json>& outgoing) {
+  if (rec_.initial_prompt.empty()) return;
+  std::string text = std::move(rec_.initial_prompt);
+  rec_.initial_prompt.clear();
+  d_.store().clear_initial_prompt(rec_.id);
+  add_transcript("user", text, false);
+  outgoing.push_back(acp_request("session/prompt", acp::prompt_params(rec_.acp_session_id, text)));
+  set_state(state::kWorking);
 }
 
 // ---------------------------------------------------------------------------
@@ -460,7 +601,11 @@ json Agent::to_json() const {
           {"child_pid", rec_.child_pid},
           {"shim_pid", rec_.shim_pid},
           {"connected", connected_},
-          {"created_at", rec_.created_at}};
+          {"created_at", rec_.created_at},
+          {"updated_at", rec_.updated_at},
+          {"topic", rec_.topic_id},
+          {"acp", rec_.acp_info},
+          {"options", rec_.options}};
 }
 
 void Agent::set_state(const std::string& s) {
@@ -616,6 +761,46 @@ json ClientSession::dispatch(const std::string& method, const json& params) {
     return json::object();
   }
   if (method == "agent.spawn") return d_.spawn(params);
+  if (method == "agent.resume") return d_.resume(params);
+  if (method == "agent.move") {
+    auto a = need_agent();
+    const std::string topic = d_.store().ensure_topic(require_string(params, "topic")).id;
+    d_.store().move_agent(a->id(), topic);
+    a->set_topic(topic);
+    return json::object();
+  }
+  if (method == "topic.list") return d_.topics();
+  if (method == "agent.mark_read") {
+    d_.store().mark_read(need_agent()->id());
+    return json::object();
+  }
+  if (method == "session.set_mode" || method == "session.set_model") {
+    need_agent()->set_option(method == "session.set_mode" ? "mode" : "model", require_string(params, "value"));
+    return json::object();
+  }
+  if (method == "topic.create") {
+    auto t = d_.store().ensure_topic(require_string(params, "name"));
+    return {{"id", t.id}, {"name", t.name}};
+  }
+  if (method == "topic.pin" || method == "topic.archive") {
+    const std::string id = require_string(params, "id");
+    if (!d_.store().get_topic(id)) throw RpcError(-32602, "no such topic: " + id);
+    const bool on = params.value("on", true);
+    if (method == "topic.pin") {
+      d_.store().set_topic_flags(id, on, std::nullopt);
+    } else {
+      d_.store().set_topic_flags(id, std::nullopt, on);
+    }
+    return json::object();
+  }
+  if (method == "session.search") {
+    json hits = json::array();
+    for (const auto& h : d_.store().search(params.value("query", std::string()), 50)) {
+      hits.push_back({{"id", h.agent_id}, {"title", h.title}, {"state", h.state}, {"topic", h.topic_id},
+                      {"snippet", h.snippet}, {"updated_at", h.updated_at}});
+    }
+    return hits;
+  }
   if (method == "agent.list") return d_.list_agents(params.value("all", false));
   if (method == "agent.get") return need_agent()->to_json();
   if (method == "agent.kill") {
@@ -779,12 +964,50 @@ json Daemon::spawn(const json& params) {
   rec.title = params.value("title", fs::path(argv[0].get<std::string>()).filename().string());
   rec.initial_prompt = params.value("prompt", std::string());
   if (!rec.initial_prompt.empty() && rec.mode != "acp") throw RpcError(-32602, "an initial prompt needs ACP mode");
+  for (const auto& [param, key] : {std::pair{"permission_mode", "mode"}, std::pair{"model", "model"}}) {
+    if (params.contains(param) && params[param].is_string() && !params[param].get<std::string>().empty()) {
+      rec.options[key] = params[param];
+    }
+  }
+  const std::string topic = params.value("topic", std::string("general"));
+  try {
+    rec.topic_id = store_.ensure_topic(topic).id;
+  } catch (const std::invalid_argument& e) {
+    throw RpcError(-32602, e.what());
+  }
   rec.state = state::kStarting;
   do {
     rec.id = random_id();
   } while (store_.get_agent(rec.id));
   store_.insert_agent(rec);
+  return launch(rec, params);
+}
 
+json Daemon::resume(const json& params) {
+  const std::string id = require_string(params, "id");
+  auto rec = store_.get_agent(id);
+  if (!rec) throw RpcError(-32602, "no such agent: " + id);
+  if (!state::is_terminal(rec->state)) throw RpcError(-32000, "agent " + id + " is still running");
+  const std::string prompt = params.value("prompt", std::string());
+  if (!prompt.empty() && rec->mode != "acp") throw RpcError(-32602, "an initial prompt needs ACP mode");
+  agents_.erase(id);
+  store_.begin_new_run(id);
+  // Keep the previous run's raw output next to the new one.
+  std::error_code ec;
+  const auto log = paths_.scrollback(id);
+  if (fs::exists(log, ec)) fs::rename(log, log.string() + "." + std::to_string(store::now_ms()), ec);
+  if (!prompt.empty()) {
+    rec->initial_prompt = prompt;
+    store_.set_initial_prompt(id, prompt);
+  }
+  store_.add_transcript(id, "system", "revived", false);
+  rec = store_.get_agent(id);
+  if (!rec) throw RpcError(-32603, "agent " + id + " disappeared");
+  return launch(*rec, params);
+}
+
+json Daemon::launch(const store::AgentRecord& rec, const json& params) {
+  const json& argv = rec.argv;
   host::ShimSpec spec;
   spec.agent_id = rec.id;
   spec.socket_path = paths_.shim_socket(rec.id).string();
@@ -815,6 +1038,7 @@ json Daemon::spawn(const json& params) {
   store_.set_pids(rec.id, started.shim_pid, started.child_pid);
   if (rec.mode == "raw") store_.set_state(rec.id, state::kWorking);
   auto stored = store_.get_agent(rec.id);
+  if (!stored) throw RpcError(-32603, "agent " + rec.id + " disappeared");
   auto a = std::make_shared<Agent>(*this, *stored, /*fresh=*/true);
   agents_[rec.id] = a;
   a->start();
@@ -826,12 +1050,38 @@ json Daemon::list_agents(bool all) {
   json out = json::array();
   for (const auto& rec : store_.list_agents(!all)) {
     auto a = agent(rec.id);
-    json j = a ? a->to_json()
+      json j = a ? a->to_json()
                : json{{"id", rec.id},     {"mode", rec.mode}, {"state", rec.state},  {"title", rec.title},
                       {"cwd", rec.cwd},   {"argv", rec.argv}, {"child_pid", rec.child_pid},
-                      {"shim_pid", rec.shim_pid}, {"connected", false}, {"created_at", rec.created_at}};
+                      {"shim_pid", rec.shim_pid}, {"connected", false}, {"created_at", rec.created_at},
+                      {"topic", rec.topic_id}, {"updated_at", rec.updated_at}};
+    j["updated_at"] = rec.updated_at;  // the store is authoritative; the in-memory copy lags
+    j["read_at"] = rec.read_at;
     j["attention"] = store_.pending(rec.id).size();
+    j["summary"] = (a && rec.mode == "raw") ? last_line(a->screen_text()) : store_.last_activity(rec.id);
     out.push_back(j);
+  }
+  return out;
+}
+
+json Daemon::topics() {
+  json out = json::array();
+  const auto agents = store_.list_agents(/*live_only=*/false);
+  for (const auto& t : store_.list_topics(false)) {
+    int live = 0;
+    int ended = 0;
+    std::size_t needs = 0;
+    for (const auto& a : agents) {
+      if (a.topic_id != t.id) continue;
+      if (state::is_terminal(a.state)) {
+        ++ended;
+      } else {
+        ++live;
+        needs += store_.pending(a.id).size();
+      }
+    }
+    out.push_back({{"id", t.id}, {"name", t.name}, {"pinned", t.pinned}, {"live", live}, {"ended", ended},
+                   {"attention", needs}});
   }
   return out;
 }

@@ -35,6 +35,19 @@ Client::Client(Client&& other) noexcept
   other.fd_ = -1;
 }
 
+Client& Client::operator=(Client&& other) noexcept {
+  if (this != &other) {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = other.fd_;
+    buf_ = std::move(other.buf_);
+    queued_ = std::move(other.queued_);
+    next_id_ = other.next_id_;
+    closed_ = other.closed_;
+    other.fd_ = -1;
+  }
+  return *this;
+}
+
 Client::~Client() {
   if (fd_ >= 0) ::close(fd_);
 }

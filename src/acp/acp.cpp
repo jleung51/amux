@@ -92,6 +92,10 @@ json new_session_params(const std::string& cwd) {
   return {{"cwd", cwd}, {"mcpServers", json::array()}};
 }
 
+json load_session_params(const std::string& session_id, const std::string& cwd) {
+  return {{"sessionId", session_id}, {"cwd", cwd}, {"mcpServers", json::array()}};
+}
+
 json prompt_params(const std::string& session_id, const std::string& text) {
   return {{"sessionId", session_id}, {"prompt", json::array({{{"type", "text"}, {"text", text}}})}};
 }

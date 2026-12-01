@@ -86,3 +86,60 @@ TEST(Store, LiveAgentsExcludeTerminalStates) {
   EXPECT_TRUE(s.list_agents(true).empty());
   EXPECT_EQ(s.list_agents(false).size(), 1u);
 }
+
+TEST(Store, TopicsAreSlugsAndAgentsMove) {
+  Store s(temp_db());
+  EXPECT_EQ(topic_id_for("Payments Refactor!"), "payments-refactor");
+  auto t = s.ensure_topic("Payments Refactor!");
+  EXPECT_EQ(t.id, "payments-refactor");
+  EXPECT_EQ(s.ensure_topic("Payments Refactor!").id, t.id);  // idempotent
+  EXPECT_THROW(s.ensure_topic("!!!"), std::invalid_argument);
+  s.insert_agent(sample());
+  EXPECT_EQ(s.get_agent("abc12345")->topic_id, "general");
+  s.move_agent("abc12345", t.id);
+  EXPECT_EQ(s.get_agent("abc12345")->topic_id, "payments-refactor");
+  s.set_topic_flags(t.id, true, std::nullopt);
+  EXPECT_EQ(s.list_topics(false).front().id, "payments-refactor");  // pinned first
+  s.set_topic_flags(t.id, std::nullopt, true);
+  EXPECT_EQ(s.list_topics(false).size(), 1u);  // only "general" left
+}
+
+TEST(Store, SearchMatchesTitlesAndTranscriptsLiterally) {
+  Store s(temp_db());
+  s.insert_agent(sample());
+  s.add_transcript("abc12345", "agent", "fixed the 100% flaky test", false);
+  ASSERT_EQ(s.search("flaky", 10).size(), 1u);
+  EXPECT_EQ(s.search("flaky", 10)[0].snippet, "fixed the 100% flaky test");
+  EXPECT_EQ(s.search("100%", 10).size(), 1u);
+  EXPECT_TRUE(s.search("10_%", 10).empty());  // wildcards are escaped
+  EXPECT_TRUE(s.search("nothing like this", 10).empty());
+}
+
+TEST(Store, NewRunResetsRunStateButKeepsSession) {
+  Store s(temp_db());
+  s.insert_agent(sample());
+  s.set_acp_session("abc12345", "sess-1");
+  s.set_acked("abc12345", 500);
+  s.set_exit("abc12345", 0, "exited");
+  s.add_outbound({"abc12345", 9, "session/prompt", json::object()});
+  s.add_transcript("abc12345", "agent", "earlier work", false);
+  s.begin_new_run("abc12345");
+  auto a = s.get_agent("abc12345");
+  EXPECT_EQ(a->state, "starting");
+  EXPECT_EQ(a->acked, 0);
+  EXPECT_FALSE(a->exit_status);
+  EXPECT_EQ(a->acp_session_id, "sess-1");  // used for session/load
+  EXPECT_TRUE(s.outbound("abc12345").empty());
+  EXPECT_EQ(s.transcript("abc12345", 0).size(), 1u);
+}
+
+TEST(Store, LastActivityPrefersAgentOutput) {
+  Store s(temp_db());
+  s.insert_agent(sample());
+  EXPECT_EQ(s.last_activity("abc12345"), "");
+  s.add_transcript("abc12345", "system", "starting", false);
+  EXPECT_EQ(s.last_activity("abc12345"), "starting");
+  s.add_transcript("abc12345", "agent", "Fixed the test", false);
+  s.add_transcript("abc12345", "system", "turn ended: end_turn", false);
+  EXPECT_EQ(s.last_activity("abc12345"), "Fixed the test");
+}

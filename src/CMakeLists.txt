@@ -12,11 +12,15 @@ add_library(amux_core STATIC
   acp/acp.cpp
   host/shim_launcher.cpp
   daemon/daemon.cpp
-  cli/client.cpp)
+  cli/client.cpp
+  cli/support.cpp)
 target_include_directories(amux_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(amux_core
   PUBLIC amux_options amux_asio nlohmann_json::nlohmann_json SQLiteCpp spdlog::spdlog amux_vterm)
 
+add_library(amux_tui STATIC tui/tui.cpp)
+target_link_libraries(amux_tui PUBLIC amux_core PRIVATE ftxui::component ftxui::dom ftxui::screen)
+
 add_executable(amux cli/main.cpp)
-target_link_libraries(amux PRIVATE amux_core amux_shim CLI11::CLI11)
+target_link_libraries(amux PRIVATE amux_core amux_tui amux_shim CLI11::CLI11)
 install(TARGETS amux RUNTIME DESTINATION bin)

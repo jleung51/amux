@@ -29,7 +29,7 @@ class Client {
   static std::optional<Client> connect(const std::string& socket_path);
 
   Client(Client&& other) noexcept;
-  Client& operator=(Client&&) = delete;
+  Client& operator=(Client&& other) noexcept;
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
   ~Client();

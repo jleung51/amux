@@ -38,6 +38,7 @@ json make_error(const json& id, int code, std::string_view message);
 
 json initialize_params();
 json new_session_params(const std::string& cwd);
+json load_session_params(const std::string& session_id, const std::string& cwd);
 json prompt_params(const std::string& session_id, const std::string& text);
 
 // Permission requests: choose which of the agent's offered options to send.

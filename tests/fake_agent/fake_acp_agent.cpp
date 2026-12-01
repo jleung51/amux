@@ -3,6 +3,7 @@
 // Prompt text controls behavior:
 //   contains "permission"  ask for permission before finishing the turn
 //   contains "exit"        exit with status 0 after the turn
+// FAKE_AGENT_LOAD=1 advertises loadSession; session/load replays one message.
 // FAKE_AGENT_LOG, if set, names a file that receives every line read.
 #include <cstdio>
 #include <cstdlib>
@@ -48,9 +49,28 @@ int main() {
     const std::string method = msg->value("method", "");
     const json id = msg->contains("id") ? (*msg)["id"] : json();
     if (method == "initialize") {
-      send({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"protocolVersion", 1}, {"agentCapabilities", json::object()}}}});
+      const bool can_load = std::getenv("FAKE_AGENT_LOAD") != nullptr;
+      send({{"jsonrpc", "2.0"},
+            {"id", id},
+            {"result", {{"protocolVersion", 1}, {"agentCapabilities", {{"loadSession", can_load}}}}}});
+    } else if (method == "session/load") {
+      chunk("REPLAYED HISTORY");  // a client must not show this twice
+      send({{"jsonrpc", "2.0"}, {"id", id}, {"result", nullptr}});
     } else if (method == "session/new") {
-      send({{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"sessionId", "fake-1"}}}});
+      send({{"jsonrpc", "2.0"},
+            {"id", id},
+            {"result",
+             {{"sessionId", "fake-1"},
+              {"modes",
+               {{"currentModeId", "default"},
+                {"availableModes", json::array({{{"id", "default"}, {"name", "Default"}},
+                                                {{"id", "plan"}, {"name", "Plan"}}})}}},
+              {"models",
+               {{"currentModelId", "small"},
+                {"availableModels", json::array({{{"modelId", "small"}, {"name", "Small"}},
+                                                 {{"modelId", "large"}, {"name", "Large"}}})}}}}}});
+    } else if (method == "session/set_mode" || method == "session/set_model") {
+      send({{"jsonrpc", "2.0"}, {"id", id}, {"result", json::object()}});
     } else if (method == "session/prompt") {
       std::string text = (*msg)["params"]["prompt"][0].value("text", "");
       chunk("Working on: " + text);

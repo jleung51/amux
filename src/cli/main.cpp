@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <CLI/CLI.hpp>
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -21,6 +22,8 @@
 #include <thread>
 
 #include "cli/client.hpp"
+#include "cli/support.hpp"
+#include "tui/tui.hpp"
 #include "common/paths.hpp"
 #include "daemon/daemon.hpp"
 #include "proto/wire.hpp"
@@ -33,84 +36,19 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string self_exe() {
-  std::error_code ec;
-  auto p = fs::read_symlink("/proc/self/exe", ec);
-  return ec ? std::string("amux") : p.string();
-}
-
-// Built-in agent catalog for M0. ACP commands per ADR-5.
-struct CatalogEntry {
-  std::vector<std::string> acp;
-  std::vector<std::string> raw;
-};
-const std::map<std::string, CatalogEntry>& catalog() {
-  static const std::map<std::string, CatalogEntry> c = {
-      {"claude", {{"npx", "-y", "@agentclientprotocol/claude-agent-acp"}, {"claude"}}},
-      {"gemini", {{"gemini", "--experimental-acp"}, {"gemini"}}},
-  };
-  return c;
-}
-
-Client connect_or_start() {
-  Paths paths = Paths::from_environment();
-  const std::string sock = paths.control_socket().string();
-  if (auto c = Client::connect(sock)) return std::move(*c);
-
-  // ADR-13: auto-start on first use. The daemon double-forks so it is not a
-  // child of this CLI process. (systemd-run delegation arrives in M1.)
-  paths.ensure();
-  pid_t pid = ::fork();
-  if (pid < 0) throw RpcFailure("cannot fork daemon");
-  if (pid == 0) {
-    ::setsid();
-    if (::fork() != 0) ::_exit(0);
-    int devnull = ::open("/dev/null", O_RDWR);
-    ::dup2(devnull, 0);
-    ::dup2(devnull, 1);
-    ::dup2(devnull, 2);
-    const std::string exe = self_exe();
-    const char* argv[] = {exe.c_str(), "daemon", "run", nullptr};
-    ::execv(exe.c_str(), const_cast<char* const*>(argv));
-    ::_exit(127);
-  }
-  ::waitpid(pid, nullptr, 0);
-  for (int i = 0; i < 100; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if (auto c = Client::connect(sock)) return std::move(*c);
-  }
-  throw RpcFailure("daemon did not start; see " + paths.daemon_log().string());
-}
-
-Client connected() {
-  Client c = connect_or_start();
-  c.call("hello", {{"protocol", 1}});
-  return c;
-}
-
-std::vector<std::string> environment() {
-  std::vector<std::string> env;
-  for (char** e = environ; *e != nullptr; ++e) env.emplace_back(*e);
-  return env;
-}
-
-std::pair<int, int> terminal_size() {
-  winsize ws{};
-  if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) return {ws.ws_row, ws.ws_col};
-  return {24, 80};
-}
-
 std::string pad(std::string s, std::size_t n) {
   if (s.size() < n) s.append(n - s.size(), ' ');
   return s;
 }
 
 void print_agents(const json& agents) {
-  std::cout << pad("ID", 10) << pad("MODE", 6) << pad("STATE", 19) << pad("NEEDS", 7) << "TITLE\n";
+  std::cout << pad("ID", 10) << pad("TOPIC", 14) << pad("MODE", 6) << pad("STATE", 19) << pad("NEEDS", 7)
+            << "TITLE\n";
   for (const auto& a : agents) {
     std::size_t needs = a.value("attention", std::size_t{0});
-    std::cout << pad(a.value("id", ""), 10) << pad(a.value("mode", ""), 6) << pad(a.value("state", ""), 19)
-              << pad(needs ? std::to_string(needs) : "", 7) << a.value("title", "") << "\n";
+    std::cout << pad(a.value("id", ""), 10) << pad(a.value("topic", ""), 14) << pad(a.value("mode", ""), 6)
+              << pad(a.value("state", ""), 19) << pad(needs ? std::to_string(needs) : "", 7) << a.value("title", "")
+              << "\n";
   }
 }
 
@@ -157,88 +95,6 @@ void print_inbox(const json& items) {
 // ---------------------------------------------------------------------------
 // attach
 // ---------------------------------------------------------------------------
-
-volatile sig_atomic_t g_winch = 0;
-
-void write_stdout(std::string_view s) {
-  while (!s.empty()) {
-    ssize_t n = ::write(STDOUT_FILENO, s.data(), s.size());
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return;
-    s.remove_prefix(static_cast<std::size_t>(n));
-  }
-}
-
-int attach_raw(Client& c, const std::string& id) {
-  auto [rows, cols] = terminal_size();
-  c.call("agent.attach", {{"id", id}, {"rows", rows}, {"cols", cols}});
-
-  termios saved{};
-  const bool tty = ::tcgetattr(STDIN_FILENO, &saved) == 0;
-  if (tty) {
-    termios raw = saved;
-    ::cfmakeraw(&raw);
-    ::tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-  }
-  struct sigaction sa {};
-  sa.sa_handler = [](int) { g_winch = 1; };
-  ::sigaction(SIGWINCH, &sa, nullptr);
-
-  std::string reason = "detached";
-  bool running = true;
-  // Returns false when the agent has exited.
-  auto handle = [&](const Frame& f) {
-    if (f.channel == proto::kTerminalChannel) {
-      write_stdout(f.payload);
-      return true;
-    }
-    json m = json::parse(f.payload, nullptr, false);
-    if (m.is_object() && m.value("method", "") == "agent.event" && m["params"].value("type", "") == "exit") {
-      reason = "agent exited (" + m["params"].value("status", "") + ")";
-      return false;
-    }
-    return true;
-  };
-  while (running && c.has_queued()) {
-    if (auto f = c.next_frame(0)) running = handle(*f);
-  }
-  while (running) {
-    if (g_winch) {
-      g_winch = 0;
-      auto [r, k] = terminal_size();
-      c.notify("agent.resize", {{"id", id}, {"rows", r}, {"cols", k}});
-    }
-    pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0}, {c.fd(), POLLIN, 0}};
-    int rc = ::poll(fds, 2, 1000);
-    if (rc < 0 && errno == EINTR) continue;
-    if (fds[0].revents & (POLLIN | POLLHUP)) {
-      char buf[4096];
-      ssize_t n = ::read(STDIN_FILENO, buf, sizeof buf);
-      if (n <= 0) break;
-      std::string_view in(buf, static_cast<std::size_t>(n));
-      auto pos = in.find('\x1d');  // Ctrl+] detaches
-      if (pos != std::string_view::npos) {
-        if (pos > 0) c.send_frame(proto::kTerminalChannel, in.substr(0, pos));
-        break;
-      }
-      c.send_frame(proto::kTerminalChannel, in);
-    }
-    if (fds[1].revents & (POLLIN | POLLHUP)) {
-      while (running) {
-        auto f = c.next_frame(0);
-        if (!f) break;
-        running = handle(*f);
-      }
-      if (c.closed()) {
-        reason = "daemon closed the connection";
-        break;
-      }
-    }
-  }
-  if (tty) ::tcsetattr(STDIN_FILENO, TCSANOW, &saved);
-  std::cout << "\x1b[0m\x1b[?25h\r\n[" << reason << "]\n";
-  return 0;
-}
 
 void handle_acp_event(const json& m, std::string& last_kind) {
   if (!m.is_object()) return;
@@ -375,11 +231,53 @@ int run(int argc, char** argv) {
   cmd_new->add_option("--cwd", cwd, "Working directory");
   cmd_new->add_option("--title", title, "Session title");
   cmd_new->add_option("prompt", prompt, "Initial prompt (ACP mode)");
+  std::string topic;
+  cmd_new->add_option("--topic,-t", topic, "Topic to file the session under");
+  std::string perm_mode;
+  std::string model;
+  cmd_new->add_option("--mode,-m", perm_mode, "Permission mode the agent offers (e.g. default, plan)");
+  cmd_new->add_option("--model", model, "Model the agent offers");
 
   auto* cmd_ls = app.add_subcommand("ls", "List agents");
   bool all = false;
   cmd_ls->add_flag("--all", all, "Include ended agents");
   cmd_ls->add_flag("--json", json_out, "JSON output");
+  std::string ls_topic;
+  cmd_ls->add_option("--topic,-t", ls_topic, "Only this topic");
+
+  auto* cmd_topic = app.add_subcommand("topic", "Manage topics");
+  cmd_topic->require_subcommand(1);
+  std::string topic_name;
+  auto* t_new = cmd_topic->add_subcommand("new", "Create a topic");
+  t_new->add_option("name", topic_name)->required();
+  auto* t_ls = cmd_topic->add_subcommand("ls", "List topics");
+  auto* t_pin = cmd_topic->add_subcommand("pin", "Pin a topic to the top");
+  t_pin->add_option("topic", topic_name)->required();
+  auto* t_archive = cmd_topic->add_subcommand("archive", "Archive a topic");
+  t_archive->add_option("topic", topic_name)->required();
+
+  std::string agent_arg;
+  auto* cmd_mv = app.add_subcommand("mv", "Move a session to another topic");
+  cmd_mv->add_option("agent", agent_arg)->required();
+  cmd_mv->add_option("topic", topic_name)->required();
+
+  auto* cmd_resume = app.add_subcommand("resume", "Revive an ended session");
+  std::string resume_prompt;
+  cmd_resume->add_option("agent", agent_arg)->required();
+  cmd_resume->add_option("prompt", resume_prompt, "Prompt to send once resumed (ACP)");
+
+  auto* cmd_set = app.add_subcommand("set", "Change a session's permission mode or model");
+  std::string set_key;
+  std::string set_value;
+  cmd_set->add_option("agent", agent_arg)->required();
+  cmd_set->add_option("setting", set_key, "mode or model")->required()->check(CLI::IsMember({"mode", "model"}));
+  cmd_set->add_option("value", set_value)->required();
+
+  auto* cmd_history = app.add_subcommand("history", "Search past and current sessions");
+  std::string query;
+  cmd_history->add_option("query", query, "Text to find in titles and transcripts");
+
+  auto* cmd_tui = app.add_subcommand("ui", "Open the terminal UI (also the default)");
 
   std::string id;
   auto* cmd_attach = app.add_subcommand("attach", "Attach to an agent (Ctrl+] detaches in raw mode)");
@@ -431,9 +329,11 @@ int run(int argc, char** argv) {
     if (*d_stop || *d_restart) {
       Paths paths = Paths::from_environment();
       if (auto c = Client::connect(paths.control_socket().string())) {
+        const int pid = c->call("daemon.status").value("pid", 0);
         c->call("daemon.stop");
-        for (int i = 0; i < 100 && fs::exists(paths.control_socket()); ++i)
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Wait for the process itself to exit so the next daemon starts cleanly.
+        for (int i = 0; i < 200 && pid > 0 && ::kill(pid, 0) == 0; ++i)
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
       }
       if (*d_stop) return 0;
       Client c = connected();
@@ -462,6 +362,9 @@ int run(int argc, char** argv) {
                      {"rows", rows},
                      {"cols", cols}};
       if (!title.empty()) params["title"] = title;
+      if (!topic.empty()) params["topic"] = topic;
+      if (!perm_mode.empty()) params["permission_mode"] = perm_mode;
+      if (!model.empty()) params["model"] = model;
       if (!prompt.empty()) params["prompt"] = prompt;
       Client c = connected();
       json a = c.call("agent.spawn", params);
@@ -471,6 +374,13 @@ int run(int argc, char** argv) {
     if (*cmd_ls) {
       Client c = connected();
       json agents = c.call("agent.list", {{"all", all}});
+      if (!ls_topic.empty()) {
+        json filtered = json::array();
+        for (const auto& a : agents) {
+          if (a.value("topic", "") == ls_topic) filtered.push_back(a);
+        }
+        agents = filtered;
+      }
       if (json_out) {
         std::cout << agents.dump(2) << "\n";
       } else {
@@ -524,6 +434,55 @@ int run(int argc, char** argv) {
       return 0;
     }
     if (*cmd_wait_) return cmd_wait(id, want_state, timeout_s);
+    if (*t_new) {
+      Client c = connected();
+      std::cout << c.call("topic.create", {{"name", topic_name}}).value("id", "") << "\n";
+      return 0;
+    }
+    if (*t_ls) {
+      Client c = connected();
+      std::cout << pad("TOPIC", 20) << pad("LIVE", 6) << pad("ENDED", 7) << "NEEDS\n";
+      for (const auto& t : c.call("topic.list")) {
+        std::cout << pad((t.value("pinned", false) ? "* " : "  ") + t.value("id", ""), 20)
+                  << pad(std::to_string(t.value("live", 0)), 6) << pad(std::to_string(t.value("ended", 0)), 7)
+                  << t.value("attention", 0) << "\n";
+      }
+      return 0;
+    }
+    if (*t_pin || *t_archive) {
+      Client c = connected();
+      c.call(*t_pin ? "topic.pin" : "topic.archive", {{"id", topic_name}});
+      return 0;
+    }
+    if (*cmd_mv) {
+      Client c = connected();
+      c.call("agent.move", {{"id", agent_arg}, {"topic", topic_name}});
+      return 0;
+    }
+    if (*cmd_resume) {
+      Client c = connected();
+      auto [rows, cols] = terminal_size();
+      json params = {{"id", agent_arg}, {"env", environment()}, {"rows", rows}, {"cols", cols}};
+      if (!resume_prompt.empty()) params["prompt"] = resume_prompt;
+      std::cout << c.call("agent.resume", params).value("id", "") << "\n";
+      return 0;
+    }
+    if (*cmd_set) {
+      Client c = connected();
+      c.call(set_key == "mode" ? "session.set_mode" : "session.set_model", {{"id", agent_arg}, {"value", set_value}});
+      return 0;
+    }
+    if (*cmd_history) {
+      Client c = connected();
+      for (const auto& h : c.call("session.search", {{"query", query}})) {
+        std::string snippet = h.value("snippet", "");
+        std::replace(snippet.begin(), snippet.end(), '\n', ' ');
+        if (snippet.size() > 70) snippet = snippet.substr(0, 67) + "...";
+        std::cout << pad(h.value("id", ""), 10) << pad(h.value("topic", ""), 14) << pad(h.value("state", ""), 19)
+                  << pad(h.value("title", ""), 20) << snippet << "\n";
+      }
+      return 0;
+    }
     if (*cmd_kill) {
       static const std::map<std::string, int> sigs = {{"TERM", SIGTERM}, {"INT", SIGINT}, {"KILL", SIGKILL}, {"HUP", SIGHUP}};
       auto it = sigs.find(signal_name);
@@ -536,15 +495,9 @@ int run(int argc, char** argv) {
       return 0;
     }
 
-    // No subcommand: the TUI arrives in M1; show the session list for now.
-    Client c = connected();
-    print_agents(c.call("agent.list", {{"all", false}}));
-    json items = c.call("attention.list");
-    if (!items.empty()) {
-      std::cout << "\nNEEDS YOU\n";
-      print_inbox(items);
-    }
-    return 0;
+    // No subcommand (or `amux ui`): the full-screen UI.
+    (void)cmd_tui;
+    return tui::run();
   } catch (const RpcFailure& e) {
     std::cerr << "amux: " << e.what() << "\n";
     return 1;

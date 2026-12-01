@@ -14,3 +14,12 @@ gtest_discover_tests(amux_unit_tests)
 add_test(NAME integration.restart_survival
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/integration/restart_survival.sh $<TARGET_FILE:amux> $<TARGET_FILE:fake_acp_agent>)
 set_tests_properties(integration.restart_survival PROPERTIES TIMEOUT 120)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME integration.tui_smoke
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/tui_smoke.py
+            $<TARGET_FILE:amux> $<TARGET_FILE:fake_acp_agent>)
+  # Exit code 77 means pyte (the Python terminal emulator) is not installed.
+  set_tests_properties(integration.tui_smoke PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+endif()

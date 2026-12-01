@@ -5,6 +5,7 @@
   "dependencies": [
     "asio",
     "cli11",
+    "ftxui",
     "nlohmann-json",
     "spdlog",
     {
