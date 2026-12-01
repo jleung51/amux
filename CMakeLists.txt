@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.25)
+project(amux VERSION 0.0.1 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(AMUX_BUILD_TESTS "Build unit and integration tests" ON)
+option(AMUX_BUILD_FUZZERS "Build libFuzzer targets (Clang only)" OFF)
+set(AMUX_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined or thread")
+option(AMUX_STATIC "Link a fully static binary (use with musl)" OFF)
+option(AMUX_WERROR "Treat warnings as errors" OFF)
+
+include(cmake/Hardening.cmake)
+include(cmake/Dependencies.cmake)
+
+add_subdirectory(src)
+if(AMUX_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+if(AMUX_BUILD_FUZZERS)
+  add_subdirectory(fuzz)
+endif()

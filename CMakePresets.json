@@ -1,0 +1,58 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "clang++", "CMAKE_C_COMPILER": "clang" }
+    },
+    {
+      "name": "vcpkg",
+      "hidden": true,
+      "inherits": "base",
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": { "VCPKG_MANIFEST_FEATURES": "tests" }
+    },
+    { "name": "debug", "inherits": "vcpkg", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "release", "inherits": "vcpkg", "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "AMUX_WERROR": "ON" } },
+    { "name": "asan-ubsan", "inherits": "vcpkg", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_SANITIZE": "address,undefined" } },
+    { "name": "tsan", "inherits": "vcpkg", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_SANITIZE": "thread" } },
+    { "name": "fuzz", "inherits": "vcpkg", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_BUILD_FUZZERS": "ON", "AMUX_SANITIZE": "address,undefined" } },
+    {
+      "name": "static-musl",
+      "inherits": "vcpkg",
+      "description": "Fully static release binary; run inside an Alpine (musl) container.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release", "AMUX_STATIC": "ON", "AMUX_BUILD_TESTS": "OFF",
+        "VCPKG_TARGET_TRIPLET": "x64-linux", "VCPKG_MANIFEST_FEATURES": ""
+      }
+    },
+    { "name": "system-debug", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "system-asan-ubsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_SANITIZE": "address,undefined" } },
+    { "name": "system-tsan", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_SANITIZE": "thread" } },
+    { "name": "system-fuzz", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "AMUX_BUILD_FUZZERS": "ON", "AMUX_SANITIZE": "address,undefined" } }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
+    { "name": "tsan", "configurePreset": "tsan" },
+    { "name": "fuzz", "configurePreset": "fuzz" },
+    { "name": "static-musl", "configurePreset": "static-musl" },
+    { "name": "system-debug", "configurePreset": "system-debug" },
+    { "name": "system-asan-ubsan", "configurePreset": "system-asan-ubsan" },
+    { "name": "system-tsan", "configurePreset": "system-tsan" },
+    { "name": "system-fuzz", "configurePreset": "system-fuzz" }
+  ],
+  "testPresets": [
+    { "name": "debug", "configurePreset": "debug", "output": { "outputOnFailure": true } },
+    { "name": "asan-ubsan", "configurePreset": "asan-ubsan", "output": { "outputOnFailure": true } },
+    { "name": "tsan", "configurePreset": "tsan", "output": { "outputOnFailure": true } },
+    { "name": "system-debug", "configurePreset": "system-debug", "output": { "outputOnFailure": true } },
+    { "name": "system-asan-ubsan", "configurePreset": "system-asan-ubsan", "output": { "outputOnFailure": true } },
+    { "name": "system-tsan", "configurePreset": "system-tsan", "output": { "outputOnFailure": true } }
+  ]
+}

@@ -1,0 +1,3 @@
+{"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}}}
+{"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {"toolCall": {"title": "Run"}, "options": [{"optionId": "a", "kind": "allow_once"}]}}
+{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s"}}

@@ -1,0 +1,10 @@
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  message(FATAL_ERROR "AMUX_BUILD_FUZZERS requires Clang (libFuzzer)")
+endif()
+
+foreach(target shim_frame client_frame acp_line terminal)
+  add_executable(fuzz_${target} ${target}_fuzz.cpp)
+  target_compile_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
+  target_link_options(fuzz_${target} PRIVATE -fsanitize=fuzzer)
+  target_link_libraries(fuzz_${target} PRIVATE amux_core amux_shim)
+endforeach()

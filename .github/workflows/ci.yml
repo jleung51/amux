@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VCPKG_COMMIT: 28e5bf83bbb7b48c379731f2d5b379b11f87dcc4  # matches vcpkg.json builtin-baseline
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-bin
+
+jobs:
+  test:
+    name: test (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [debug, asan-ubsan, tsan, release]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-18 libclang-rt-18-dev
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-bin
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
+      - name: Bootstrap vcpkg
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: Test
+        if: matrix.preset != 'release'
+        run: ctest --preset ${{ matrix.preset }}
+      - name: Test (release)
+        if: matrix.preset == 'release'
+        run: ctest --test-dir build/release --output-on-failure
+
+  clang-tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-18 clang-tidy-18 libasio-dev nlohmann-json3-dev \
+            libspdlog-dev libsqlitecpp-dev libcli11-dev libgtest-dev
+      - name: Configure
+        run: cmake --preset system-debug
+      - name: clang-tidy
+        run: run-clang-tidy-18 -p build/system-debug -quiet '/src/(acp|cli|common|daemon|host|proto|shim|store|term)/'
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-18 libclang-rt-18-dev
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-bin
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
+      - name: Bootstrap vcpkg
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Build fuzzers
+        run: cmake --preset fuzz && cmake --build --preset fuzz
+      - name: Fuzz (60 s per target)
+        run: |
+          mkdir -p artifacts
+          for t in shim_frame client_frame acp_line terminal; do
+            mkdir -p "corpus-run/$t"
+            ./build/fuzz/fuzz/fuzz_$t -max_total_time=60 -timeout=10 -max_len=8192 \
+              -artifact_prefix=artifacts/$t- "corpus-run/$t" "fuzz/corpus/$t"
+          done
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: artifacts/
+
+  static-musl:
+    runs-on: ubuntu-24.04
+    container: alpine:3.20
+    env:
+      VCPKG_FORCE_SYSTEM_BINARIES: "1"
+    steps:
+      - name: Install tools
+        run: apk add --no-cache bash build-base cmake ninja git curl zip unzip tar pkgconf linux-headers perl python3 file
+      - uses: actions/checkout@v4
+      - name: Bootstrap vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Build static binary
+        run: |
+          cmake --preset static-musl -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          cmake --build --preset static-musl
+      - name: Check binary
+        run: |
+          file build/static-musl/src/amux
+          file build/static-musl/src/amux | grep -q 'static'
+          ./build/static-musl/src/amux --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amux-x86_64-linux-musl
+          path: build/static-musl/src/amux
