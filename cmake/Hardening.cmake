@@ -18,11 +18,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
   target_compile_options(amux_options INTERFACE -fcf-protection=full)
 endif()
 target_link_options(amux_options INTERFACE -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+# Position-independent executables in both cases. A static build uses
+# -static-pie alone: adding -static makes GCC pick the non-PIE crtbeginT.o.
+target_compile_options(amux_options INTERFACE -fPIE)
 if(NOT AMUX_STATIC)
-  target_compile_options(amux_options INTERFACE -fPIE)
   target_link_options(amux_options INTERFACE -pie)
 else()
-  target_link_options(amux_options INTERFACE -static -static-pie)
+  target_link_options(amux_options INTERFACE -static-pie)
 endif()
 
 if(AMUX_SANITIZE)
