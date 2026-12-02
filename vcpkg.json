@@ -1,0 +1,27 @@
+{
+  "name": "amux",
+  "version-string": "0.0.1",
+  "builtin-baseline": "28e5bf83bbb7b48c379731f2d5b379b11f87dcc4",
+  "dependencies": [
+    "asio",
+    "cli11",
+    "ftxui",
+    "nlohmann-json",
+    "spdlog",
+    {
+      "name": "sqlite3",
+      "features": [
+        "fts5"
+      ]
+    },
+    "sqlitecpp"
+  ],
+  "features": {
+    "tests": {
+      "description": "Build unit tests",
+      "dependencies": [
+        "gtest"
+      ]
+    }
+  }
+}
